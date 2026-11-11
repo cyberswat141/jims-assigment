@@ -38,7 +38,7 @@ def main():
     priv_path = folder / "priv.pem"
     pub_path = folder / "pub.pem"
     folder.mkdir(exist_ok=True)
-    password = getpass.getpass(prompt='Password: ')
+    password = getpass.getpass(prompt='Password: ').encode()
     key = gen_key()
     save_private_key(key, priv_path, password)
     save_pub_key(key, pub_path)
