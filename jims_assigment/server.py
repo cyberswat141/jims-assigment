@@ -15,6 +15,7 @@ def sending_data(conn, addr):
 
     with conn:
         print(f"client connection{addr}")
+        print("To quit the connection type 'quit' ")
         while True:
             msg = input("> ")
 
@@ -44,7 +45,7 @@ def main():
         t2 = threading.Thread(target=sending_data, args=(conn, addr))
         t2.start()
 
-        t1.join
-        t2.join
+        t1.join()
+        t2.join()
 
 main()
