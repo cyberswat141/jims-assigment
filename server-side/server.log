@@ -1,0 +1,12 @@
+[2026-11-30 20:00:00.775329] [SERVER] SRS listening on 0.0.0.0:7878
+[2026-11-30 20:00:00.776247] [SERVER] Server public-key SHA-256 fingerprint: fc26831c12358a68ab82a53cd5fe8a732d25e4b2cfb0549f2299a5e9cc7d7c16
+[2026-11-30 20:00:00.776882] [SERVER] Registered clients: (none)
+[2026-11-30 20:06:28.282273] [SERVER <- CLIENT 127.0.0.1:56935] Connection accepted.
+[2026-11-30 20:06:28.283863] [SERVER <- CLIENT 127.0.0.1:56935] REJECTED (client 'client'): Client 'client' is not recognised or authorised.
+[2026-11-30 20:09:26.887856] [SERVER <- CLIENT 127.0.0.1:56953] Connection accepted.
+[2026-11-30 20:09:26.898388] [SERVER <- CLIENT 127.0.0.1:56953] Client 'client' key matches registry (SHA-256 9bcdad1c4a21344bfe27b21e5b070ba13d5c805ac3e9b55eb8b5f957729ad1b0).
+[2026-11-30 20:09:26.907683] [SERVER <- CLIENT 127.0.0.1:56953] Client 'client' AUTHENTICATED; fresh AES-256 session key recovered.
+[2026-11-30 20:09:26.912620] [SERVER <- CLIENT 127.0.0.1:56953] Receiving 'test.txt' (0 bytes) from 'client'.
+[2026-11-30 20:09:26.914405] [SERVER <- CLIENT 127.0.0.1:56953] RECEIVED file SHA-512 (recomputed): cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e
+[2026-11-30 20:09:26.915223] [SERVER <- CLIENT 127.0.0.1:56953] RSA-PSS / SHA-512 signature VALID for client 'client'.
+[2026-11-30 20:09:26.916389] [SERVER <- CLIENT 127.0.0.1:56953] ACCEPTED and stored: C:\code\server-side\received_files\client_20261130_200926_915631_test.txt
