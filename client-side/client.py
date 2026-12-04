@@ -3,7 +3,8 @@
 Sends ANY file type to the SRS server on PC9 port 7878:
   0. on first run, generates ITS OWN RSA key pair (private key never leaves PC1)
   1. proves its identity (client ID + registered RSA key + signed challenge)
-  2. checks the server's public key against a pinned, trusted copy
+  2. receives the server's public key AUTOMATICALLY; trusts it on first use
+     (saved once the server proves it holds the private key), then pins it
   3. makes a fresh AES-256 key, wraps it with the SERVER's RSA public key
   4. File -> SHA-512 -> digest -> RSA-PSS signature with the CLIENT private key
   5. sends the file as AES-256-GCM encrypted chunks + the signature
@@ -256,14 +257,10 @@ def upload(server_ip, port, file_path, client_id, key_dir, server_key_path, atta
         raise ValueError("File not found: " + file_path)
     client_private, created = load_own_private_key("client", key_dir)
     client_public = client_private.public_key()
-    if created:
-        print("\nNEXT: give client_keys/client_public.pem to the server admin to save as "
-              "registered_clients/{}.pem on the server (out-of-band).\n".format(client_id))
-    if not os.path.isfile(server_key_path):
-        raise ValueError("No trusted server key at {} - copy the server's server_public.pem "
-                         "there out-of-band first.".format(server_key_path))
-    with open(server_key_path, "rb") as source:
-        pinned_server_key = load_public(source.read())
+    pinned_server_key = None
+    if os.path.isfile(server_key_path):
+        with open(server_key_path, "rb") as source:
+            pinned_server_key = load_public(source.read())
     name = os.path.basename(file_path)
 
     # Step 3 (part 1): File -> SHA-512 -> digest -> sign with CLIENT private key
@@ -299,13 +296,17 @@ def upload(server_ip, port, file_path, client_id, key_dir, server_key_path, atta
         if reply.get("type") != "SERVER_HELLO":
             raise ValueError("Unexpected server reply.")
 
-        # Step 1: received server key must match the trusted (pinned) copy -> stops MITM
+        # Step 1: server public key received AUTOMATICALLY over the network
         server_key = load_public(reply["pem"].encode("ascii"))
-        print("[CLIENT] Server public key SHA-256: " + key_fingerprint(server_key))
-        if key_fingerprint(server_key) != key_fingerprint(pinned_server_key):
-            raise ValueError("SERVER KEY DOES NOT MATCH THE TRUSTED COPY - possible "
+        print("[CLIENT] Received server public key automatically (SHA-256 {}).".format(
+            key_fingerprint(server_key)))
+        if pinned_server_key is None:
+            print("[CLIENT] First connection: trusting this server key (trust on first use).")
+        elif key_fingerprint(server_key) != key_fingerprint(pinned_server_key):
+            raise ValueError("SERVER KEY HAS CHANGED since the first connection - possible "
                              "man-in-the-middle. Aborting before sending anything.")
-        print("[CLIENT] Server key matches the trusted copy.")
+        else:
+            print("[CLIENT] Server key matches the key pinned on first use.")
         challenge = unb64(reply["challenge"])
         if len(challenge) != 32:
             raise ValueError("Invalid challenge.")
@@ -327,6 +328,13 @@ def upload(server_ip, port, file_path, client_id, key_dir, server_key_path, atta
         if welcome[:1] != b"K":
             raise ValueError("Unexpected server message.")
         print("[SERVER] " + parse_json(welcome[1:])["message"])
+        # The server could only send that encrypted reply if its private key unwrapped
+        # our AES key, so it really owns this public key -> now safe to pin it.
+        if pinned_server_key is None:
+            os.makedirs(os.path.dirname(server_key_path), exist_ok=True)
+            with open(server_key_path, "wb") as target:
+                target.write(public_pem(server_key))
+            print("[CLIENT] Server key saved and pinned at " + server_key_path)
 
         # Encrypted metadata, chunks, then the signature
         started = time.time()
@@ -398,7 +406,7 @@ def main():
     parser.add_argument("--client-id", default="client", help="ID registered on the server")
     parser.add_argument("--key-dir", default=KEY_DIR)
     parser.add_argument("--server-key", default=TRUSTED_SERVER_KEY,
-                        help="trusted copy of the server public key")
+                        help="where the server key is pinned after the first connection")
     parser.add_argument("--demo-attack", choices=ATTACKS, default=None,
                         help="deliberately break one thing to show the server rejects it")
     args = parser.parse_args()

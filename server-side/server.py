@@ -5,20 +5,28 @@ the client sends a file, and this server only stores it if EVERY check passes.
 
   Step 1  RSA keys: on first run the server generates ITS OWN key pair here
           (private key password-protected, never sent over the network).
-          Public keys are exchanged over the network, then CHECKED against
-          copies registered out-of-band (so an attacker can't swap keys in).
+          Public keys are exchanged AUTOMATICALLY over the network in the
+          handshake. An authorised client's key is registered on its first
+          verified connection, then pinned: a different key later is rejected.
   Step 2  The client makes a fresh AES-256 session key, wraps it with THIS
           server's RSA public key (RSA-OAEP); only our private key unwraps it.
           File chunks are encrypted + authenticated with AES-256-GCM.
   Step 3  The client signs the file's SHA-512 digest (RSA-PSS). We recompute
           SHA-512 from the decrypted file and verify the signature with the
           client's REGISTERED public key.
-  Step 4  Source authentication: unknown client ID -> reject; offered key not
-          the registered key -> reject; the client must sign a fresh random
-          challenge with its private key -> proves it is really that client.
+  Step 4  Source authentication: client ID not in authorised_clients.txt ->
+          reject; key differs from the registered (pinned) key -> reject; the
+          client must sign a fresh random challenge with its private key ->
+          proves it really holds that key.
+
+  Activity 3  Brute-force protection (BruteForceGuard): every failed attempt is
+          counted per source IP; too many inside a time window -> that IP is
+          blocked BEFORE any crypto work, with each repeat ban twice as long.
 
 Python 3.5-compatible syntax (no f-strings), like the lab tutorials.
 Run:  python3 server.py            (listens on 0.0.0.0:7878)
+      python3 server.py --no-guard (protection OFF - only for the before/after demo)
+      python3 server.py --show-bans | --unban <ip>
 """
 import argparse
 import base64
@@ -31,6 +39,8 @@ import socket
 import struct
 import tempfile
 import threading
+import time
+from collections import deque
 from datetime import datetime
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
@@ -48,12 +58,15 @@ AAD = b"SRS-UPLOAD-1"     # extra authenticated data bound into every GCM messag
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 KEY_DIR = os.path.join(BASE, "server_keys")
-REGISTRY_DIR = os.path.join(BASE, "registered_clients")   # <client_id>.pem files
+REGISTRY_DIR = os.path.join(BASE, "registered_clients")   # <client_id>.pem, saved automatically
+AUTH_FILE = os.path.join(BASE, "authorised_clients.txt")   # client IDs allowed to upload
+BAN_FILE = os.path.join(BASE, "server_bans.json")          # Activity 3: bans survive a restart
 SAVE_DIR = os.path.join(BASE, "received_files")
 LOG_FILE = os.path.join(BASE, "server.log")
 CLIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 print_lock = threading.Lock()
+registry_lock = threading.Lock()   # two first connections can't register at once
 
 
 class Rejected(Exception):
@@ -254,13 +267,50 @@ def load_own_private_key(role, key_dir):
     return private, False
 
 
-def load_registered_key(client_id):
-    """Step 4: the ONLY trusted copy of a client's key is the one registered here."""
-    path = os.path.join(REGISTRY_DIR, client_id + ".pem")
-    if not os.path.isfile(path):
+def authorised_ids():
+    """Step 4: which client IDs may upload at all. Re-read on every connection."""
+    if not os.path.exists(AUTH_FILE):
+        with open(AUTH_FILE, "w", encoding="utf-8") as target:
+            target.write("# One authorised client ID per line. Lines starting with # are ignored.\n")
+            target.write("client\n")
+    allowed = set()
+    with open(AUTH_FILE, "r", encoding="utf-8") as source:
+        for line in source:
+            name = line.split("#", 1)[0].strip()
+            if name:
+                allowed.add(name)
+    return allowed
+
+
+def registered_key_for(client_id, offered_key):
+    """Return (trusted key, is_new). The key arrived AUTOMATICALLY over the network.
+    - ID not authorised            -> reject
+    - key already registered       -> it must match (pinned), else reject
+    - authorised but no key yet    -> first use: trust the offered key (saved only
+                                      after the client proves it holds the private key)"""
+    if client_id not in authorised_ids():
         raise Rejected("Client '{}' is not recognised or authorised.".format(client_id))
-    with open(path, "rb") as source:
-        return load_public(source.read())
+    path = os.path.join(REGISTRY_DIR, client_id + ".pem")
+    if os.path.isfile(path):
+        with open(path, "rb") as source:
+            registered = load_public(source.read())
+        if key_fingerprint(offered_key) != key_fingerprint(registered):
+            raise Rejected("Public key does not match the key registered for '{}'.".format(client_id))
+        return registered, False
+    return offered_key, True
+
+
+def register_client_key(client_id, key):
+    """Save a first-use key. 'xb' fails if another connection registered it first."""
+    path = os.path.join(REGISTRY_DIR, client_id + ".pem")
+    with registry_lock:
+        try:
+            with open(path, "xb") as target:
+                target.write(public_pem(key))
+        except FileExistsError:
+            with open(path, "rb") as source:
+                if key_fingerprint(load_public(source.read())) != key_fingerprint(key):
+                    raise Rejected("Public key does not match the key registered for '{}'.".format(client_id))
 
 
 # ------------------------------------------------------- AES-256-GCM messages
@@ -297,6 +347,182 @@ def safe_filename(name):
     return name
 
 
+# ------------------------------------------- Activity 3: brute-force protection
+class BruteForceGuard:
+    """Stops one source IP from making unlimited failed attempts.
+
+    Problem: without it an attacker can hammer port 7878 as fast as the network
+    allows - guessing which client IDs exist, trying stolen or forged keys,
+    replaying handshakes - and every attempt costs the server RSA work.
+
+    How it works (per source IP address):
+      1. Every failed attempt (any rejection, or dropping the connection before
+         authenticating) is time-stamped. Old ones fall out of a sliding window.
+      2. max_failures inside window seconds -> the IP is BLOCKED.
+      3. Each repeat block doubles: base_ban, 2x, 4x ... up to max_ban
+         (exponential back-off), so a patient attacker gets slower and slower.
+      4. A blocked IP is refused straight after accept(), BEFORE any parsing or
+         RSA work, so an attack can't burn the server's CPU either.
+      5. At most max_parallel open connections per IP, so an attacker can't
+         fire hundreds of attempts at once before the counter catches up.
+      6. Bans are saved to server_bans.json, so restarting the server
+         doesn't wipe them. A successful upload clears that IP's history.
+    """
+
+    def __init__(self, enabled=True, max_failures=5, window=300, base_ban=60,
+                 max_ban=3600, max_parallel=5, state_file=BAN_FILE):
+        self.enabled = enabled
+        self.max_failures = max_failures
+        self.window = window
+        self.base_ban = base_ban
+        self.max_ban = max_ban
+        self.max_parallel = max_parallel
+        self.state_file = state_file
+        self.lock = threading.Lock()   # shared by every client thread
+        self.failures = {}             # ip -> deque of failure times inside the window
+        self.bans = {}                 # ip -> {"until": epoch seconds, "count": bans so far}
+        self.active = {}               # ip -> connections open right now
+        self.dropped = {}              # ip -> connections refused while blocked
+        self.file_stamp = None         # notices --unban run while the server is up
+        self._load()
+
+    def _load(self):
+        if not os.path.exists(self.state_file):
+            return
+        try:
+            with open(self.state_file, "r", encoding="utf-8") as source:
+                data = json.load(source)
+            bans = {}
+            for ip, entry in data.get("bans", {}).items():
+                bans[ip] = {"until": float(entry["until"]), "count": int(entry["count"])}
+            self.bans = bans
+            self.file_stamp = os.path.getmtime(self.state_file)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            log("[SECURITY]", "Ban file unreadable - starting with no bans.")
+
+    def _save(self):
+        # Write to a temp file then swap it in, so a crash can't leave half a file.
+        temporary = self.state_file + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as target:
+            json.dump({"bans": self.bans}, target, indent=2)
+        os.replace(temporary, self.state_file)
+        self.file_stamp = os.path.getmtime(self.state_file)
+
+    def _sync(self):
+        """Pick up changes made by 'server.py --unban' while this server is running."""
+        try:
+            stamp = os.path.getmtime(self.state_file)
+        except OSError:
+            stamp = None
+        if stamp != self.file_stamp:
+            self.bans = {}
+            self._load()
+            self.file_stamp = stamp
+
+    def _remaining(self, ip):
+        entry = self.bans.get(ip)
+        return max(0.0, entry["until"] - time.time()) if entry else 0.0
+
+    def admit(self, ip):
+        """Called for EVERY new connection before any work. None = let it in."""
+        if not self.enabled:
+            return None
+        note = None
+        with self.lock:
+            self._sync()
+            remaining = self._remaining(ip)
+            if remaining > 0:
+                self.dropped[ip] = self.dropped.get(ip, 0) + 1
+                count = self.dropped[ip]
+                if count == 1 or count % 50 == 0:   # don't flood the log during an attack
+                    note = "Refused connection #{} from blocked {} ({} s left).".format(
+                        count, ip, int(remaining) + 1)
+                reason = "Too many failed attempts from {}. Blocked for another {} s.".format(
+                    ip, int(remaining) + 1)
+            elif self.active.get(ip, 0) >= self.max_parallel:
+                note = "Refused {}: already {} connections open.".format(ip, self.max_parallel)
+                reason = "Too many simultaneous connections from {} (limit {}).".format(
+                    ip, self.max_parallel)
+            else:
+                self.active[ip] = self.active.get(ip, 0) + 1
+                return None
+        if note:
+            log("[SECURITY]", note)
+        return reason
+
+    def finished(self, ip):
+        if not self.enabled:
+            return
+        with self.lock:
+            count = self.active.get(ip, 0) - 1
+            if count > 0:
+                self.active[ip] = count
+            else:
+                self.active.pop(ip, None)
+
+    def record_failure(self, ip, reason):
+        if not self.enabled:
+            return
+        with self.lock:
+            stamp = time.time()
+            recent = self.failures.setdefault(ip, deque())
+            recent.append(stamp)
+            while recent and recent[0] < stamp - self.window:   # sliding window
+                recent.popleft()
+            count = len(recent)
+            if count < self.max_failures:
+                message = "Failed attempt {}/{} from {} within {} s ({}).".format(
+                    count, self.max_failures, ip, self.window, reason)
+            else:
+                previous = self.bans.get(ip, {}).get("count", 0)
+                seconds = min(self.base_ban * (2 ** previous), self.max_ban)   # back-off
+                self.bans[ip] = {"until": stamp + seconds, "count": previous + 1}
+                self.dropped.pop(ip, None)
+                recent.clear()
+                self._save()
+                message = "BLOCKED {} for {} s after {} failed attempts (block #{}).".format(
+                    ip, seconds, count, previous + 1)
+        log("[SECURITY]", message)
+
+    def record_success(self, ip):
+        if not self.enabled:
+            return
+        with self.lock:
+            self.failures.pop(ip, None)
+            if self.bans.pop(ip, None) is not None:
+                self._save()
+
+    def unban(self, ip):
+        with self.lock:
+            found = self.bans.pop(ip, None) is not None
+            self.failures.pop(ip, None)
+            if found:
+                self._save()
+        return found
+
+    def describe(self):
+        with self.lock:
+            rows = []
+            for ip in sorted(self.bans):
+                entry = self.bans[ip]
+                rows.append((ip, entry["count"], int(self._remaining(ip))))
+        return rows
+
+
+def refuse(connection, reason):
+    """Turn a blocked IP away cheaply: one plaintext line, no crypto, short timeout."""
+    try:
+        connection.settimeout(2)
+        send_frame(connection, json_bytes({"type": "REJECTED", "message": reason}))
+        connection.shutdown(socket.SHUT_WR)
+        while connection.recv(65536):
+            pass
+    except OSError:
+        pass
+    finally:
+        connection.close()
+
+
 # ------------------------------------------------------------ one client
 def drain(connection):
     """After rejecting, read whatever the client is still sending so it gets our reply."""
@@ -309,8 +535,10 @@ def drain(connection):
         pass
 
 
-def handle_client(connection, address, server_private, server_public):
+def handle_client(connection, address, server_private, server_public, guard):
     label = "[SERVER <- CLIENT {}:{}]".format(address[0], address[1])
+    ip = address[0]
+    authenticated = False
     session_key = None
     sequence_out = 0
     temporary_path = None
@@ -330,11 +558,14 @@ def handle_client(connection, address, server_private, server_public):
             offered_key = load_public(hello["pem"].encode("ascii"))
         except (ValueError, KeyError, AttributeError):
             raise Rejected("Invalid cryptographic key presented.")
-        registered_key = load_registered_key(client_id)          # unknown -> Rejected
-        if key_fingerprint(offered_key) != key_fingerprint(registered_key):
-            raise Rejected("Public key does not match the key registered for '{}'.".format(client_id))
-        log(label, "Client '{}' key matches registry (SHA-256 {}).".format(
-            client_id, key_fingerprint(registered_key)))
+        log(label, "Received client '{}' public key automatically (SHA-256 {}).".format(
+            client_id, key_fingerprint(offered_key)))
+        registered_key, first_use = registered_key_for(client_id, offered_key)
+        if first_use:
+            log(label, "Client '{}' is authorised but has no registered key yet - "
+                       "will register this key once it proves possession.".format(client_id))
+        else:
+            log(label, "Client '{}' key matches its registered key.".format(client_id))
 
         # ---- Step 1: send our public key + a fresh random challenge
         challenge = os.urandom(32)
@@ -362,6 +593,9 @@ def handle_client(connection, address, server_private, server_public):
             rsa_verify(registered_key, proof, proof_data)
         except InvalidSignature:
             raise Rejected("Source authentication failed (challenge signature invalid).")
+        if first_use:
+            register_client_key(client_id, registered_key)
+            log(label, "Registered public key for client '{}' (first use, now pinned).".format(client_id))
         try:
             recovered = server_private.decrypt(wrapped, oaep())   # needs OUR private key
         except ValueError:
@@ -369,6 +603,7 @@ def handle_client(connection, address, server_private, server_public):
         if len(recovered) != 32:
             raise Rejected("Session key is not AES-256 (32 bytes).")
         session_key = recovered
+        authenticated = True
         log(label, "Client '{}' AUTHENTICATED; fresh AES-256 session key recovered.".format(client_id))
         encrypt_message(connection, session_key, b"S2C!", sequence_out,
                         b"K" + json_bytes({"message": "Authenticated. Send the file."}))
@@ -440,6 +675,7 @@ def handle_client(connection, address, server_private, server_public):
         os.rename(temporary_path, final_path)
         temporary_path = None
         log(label, "ACCEPTED and stored: " + final_path)
+        guard.record_success(ip)
         encrypt_message(connection, session_key, b"S2C!", sequence_out, b"A" + json_bytes({
             "status": "ACCEPTED", "stored_as": final_name, "sha512": recomputed,
             "message": "File authenticated, verified and stored."}))
@@ -452,6 +688,7 @@ def handle_client(connection, address, server_private, server_public):
         else:
             reason = "Invalid message or cryptographic parameters ({}).".format(error)
         log(label, "REJECTED (client '{}'): {}".format(client_id, reason))
+        guard.record_failure(ip, reason)     # counted BEFORE replying, so a retry is caught
         try:
             if session_key is not None:
                 encrypt_message(connection, session_key, b"S2C!", sequence_out,
@@ -463,18 +700,19 @@ def handle_client(connection, address, server_private, server_public):
             pass
     except OSError as error:
         log(label, "Connection error: {}".format(error))
+        if not authenticated:
+            # probing the port, or stalling the handshake, counts as a failed attempt
+            guard.record_failure(ip, "connection dropped before authenticating")
     finally:
         if temporary_path and os.path.exists(temporary_path):
             os.remove(temporary_path)    # never keep an unverified upload
         connection.close()
+        guard.finished(ip)
 
 
-def start_server(host, port):
+def start_server(host, port, guard):
     server_private, created = load_own_private_key("server", KEY_DIR)
     server_public = server_private.public_key()
-    if created:
-        print("\nNEXT: copy server_keys/server_public.pem to the client PC as "
-              "trusted_server/server_public.pem (USB / out-of-band, NOT the private key).\n")
     os.makedirs(REGISTRY_DIR, exist_ok=True)
     os.makedirs(SAVE_DIR, exist_ok=True)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -483,14 +721,33 @@ def start_server(host, port):
         listener.listen(10)
         log("[SERVER]", "SRS listening on {}:{}".format(host, port))
         log("[SERVER]", "Server public-key SHA-256 fingerprint: " + key_fingerprint(server_public))
+        log("[SERVER]", "Authorised client IDs ({}): {}".format(
+            os.path.basename(AUTH_FILE), ", ".join(sorted(authorised_ids())) or "(none)"))
         registered = sorted(f[:-4] for f in os.listdir(REGISTRY_DIR) if f.endswith(".pem"))
-        log("[SERVER]", "Registered clients: {}".format(", ".join(registered) or "(none)"))
+        log("[SERVER]", "Clients with a registered key: {}".format(", ".join(registered) or "(none yet)"))
+        if guard.enabled:
+            log("[SECURITY]", "Brute-force protection ON: {} failures in {} s -> block {} s, "
+                "doubling to max {} s; max {} connections per IP.".format(
+                    guard.max_failures, guard.window, guard.base_ban, guard.max_ban, guard.max_parallel))
+            for ip, count, left in guard.describe():
+                if left > 0:
+                    log("[SECURITY]", "Still blocked from before restart: {} ({} s left).".format(ip, left))
+        else:
+            log("[SECURITY]", "WARNING: brute-force protection is OFF (--no-guard).")
         try:
             while True:
                 connection, address = listener.accept()
+                # Activity 3: blocked IPs are turned away here, before ANY work.
+                reason = guard.admit(address[0])
+                if reason is not None:
+                    turned_away = threading.Thread(target=refuse, args=(connection, reason))
+                    turned_away.daemon = True
+                    turned_away.start()
+                    continue
                 # One thread per client so several can upload at once.
                 worker = threading.Thread(target=handle_client,
-                                          args=(connection, address, server_private, server_public))
+                                          args=(connection, address, server_private,
+                                                server_public, guard))
                 worker.daemon = True
                 worker.start()
         except KeyboardInterrupt:
@@ -501,9 +758,43 @@ def main():
     parser = argparse.ArgumentParser(description="SRS secure upload server")
     parser.add_argument("--host", default=HOST)
     parser.add_argument("--port", type=int, default=PORT)
+    guard_options = parser.add_argument_group("brute-force protection (Activity 3)")
+    guard_options.add_argument("--no-guard", action="store_true",
+                               help="turn protection OFF (only for the before/after demo)")
+    guard_options.add_argument("--max-failures", type=int, default=5,
+                               help="failed attempts allowed per IP inside the window (default 5)")
+    guard_options.add_argument("--window", type=int, default=300,
+                               help="sliding window in seconds (default 300)")
+    guard_options.add_argument("--ban-time", type=int, default=60,
+                               help="first block in seconds, doubles each time (default 60)")
+    guard_options.add_argument("--max-ban", type=int, default=3600,
+                               help="longest block in seconds (default 3600)")
+    guard_options.add_argument("--max-parallel", type=int, default=5,
+                               help="open connections allowed per IP (default 5)")
+    guard_options.add_argument("--show-bans", action="store_true", help="list blocked IPs and exit")
+    guard_options.add_argument("--unban", metavar="IP", help="lift the block on IP and exit")
     args = parser.parse_args()
+    for name in ("max_failures", "window", "ban_time", "max_ban", "max_parallel"):
+        if getattr(args, name) < 1:
+            parser.error("--{} must be at least 1".format(name.replace("_", "-")))
+
+    guard = BruteForceGuard(enabled=not args.no_guard, max_failures=args.max_failures,
+                            window=args.window, base_ban=args.ban_time,
+                            max_ban=args.max_ban, max_parallel=args.max_parallel)
+    if args.show_bans:
+        rows = guard.describe()
+        if not rows:
+            print("No IP addresses are blocked.")
+        for ip, count, left in rows:
+            print("{:<16} blocks so far: {:<3} {}".format(
+                ip, count, "blocked, {} s left".format(left) if left else "not blocked now"))
+        return
+    if args.unban:
+        print("Unblocked {}.".format(args.unban) if guard.unban(args.unban)
+              else "{} was not blocked.".format(args.unban))
+        return
     try:
-        start_server(args.host, args.port)
+        start_server(args.host, args.port, guard)
     except (OSError, ValueError, TypeError) as error:
         parser.exit(1, "Server failed: {}\n".format(error))
 
